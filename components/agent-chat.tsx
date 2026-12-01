@@ -1,8 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport } from "ai";
+import { WorkflowChatTransport } from "@ai-sdk/workflow/client";
 import {
   Conversation,
   ConversationContent,
@@ -33,10 +33,35 @@ import { Bot, User, Sparkles } from "lucide-react";
 export function AgentChat() {
   const [input, setInput] = useState("");
 
+  // Check for an active workflow run on mount for reconnection
+  const activeRunId = useMemo(() => {
+    if (typeof window === "undefined") return undefined;
+    return localStorage.getItem("active-workflow-run-id") ?? undefined;
+  }, []);
+
   const { messages, sendMessage, status, error } = useChat({
-    transport: new DefaultChatTransport({
+    resume: Boolean(activeRunId),
+    transport: new WorkflowChatTransport({
       api: "/api/chat",
-    }),
+      maxConsecutiveErrors: 10,
+      onChatSendMessage: (response) => {
+        const workflowRunId = response.headers.get("x-workflow-run-id");
+        if (workflowRunId) {
+          localStorage.setItem("active-workflow-run-id", workflowRunId);
+        }
+      },
+      onChatEnd: () => {
+        localStorage.removeItem("active-workflow-run-id");
+      },
+      prepareReconnectToStreamRequest: ({ api, ...rest }) => {
+        const runId = localStorage.getItem("active-workflow-run-id");
+        if (!runId) throw new Error("No active workflow run ID found");
+        return {
+          ...rest,
+          api: `/api/chat/${encodeURIComponent(runId)}/stream`,
+        };
+      },
+    }) as any,
   });
 
   const isGenerating = status === "submitted" || status === "streaming";

@@ -1,19 +1,21 @@
 import { tool } from "ai";
 import { z } from "zod";
+import { start } from "workflow/api";
 import {
   getProducts,
   getProductById,
   getProductStock,
   getCategories,
-  getOrder,
-  notifyReturnInProcess,
-  preauthorizeRefund,
-  createReturn,
   getBackOfficeReturns,
   getBackOfficeSupportTickets,
   getBackOfficeStock,
   getBackOfficeSales,
+  type GetBackOfficeSupportTicketsParams,
+  type GetBackOfficeReturnsParams,
+  type GetBackOfficeStockParams,
+  type GetBackOfficeSalesParams,
 } from "@/lib/api";
+import { processReturnWorkflow } from "@/lib/workflows/return-flow";
 import {
   runSandboxCommand,
   readSandboxMemory,
@@ -28,12 +30,148 @@ import type {
 } from "@/lib/types";
 
 // ---------------------------------------------------------------------------
+// Durable Step Functions for Tools
+// ---------------------------------------------------------------------------
+
+export async function searchProductsStep(params: {
+  search?: string;
+  category?: string;
+  page?: number;
+  limit?: number;
+}) {
+  "use step";
+  const limit = Math.min(Math.max(params.limit ?? 4, 1), 6);
+  const products = await getProducts({
+    search: params.search,
+    category: params.category,
+    page: params.page,
+    limit,
+  });
+
+  const boundedProducts = products.slice(0, limit).map((p) => ({
+    id: p.id,
+    name: p.name,
+    slug: p.slug,
+    price: p.price,
+    currency: p.currency,
+    category: p.category,
+    images: p.images && p.images.length > 0 ? [p.images[0]] : [],
+    description: p.description?.slice(0, 160) ?? "",
+  }));
+
+  return {
+    success: true,
+    count: boundedProducts.length,
+    products: boundedProducts,
+  };
+}
+
+export async function getCategoriesStep() {
+  "use step";
+  const categories = await getCategories();
+  return {
+    success: true,
+    categories,
+  };
+}
+
+export async function getProductDetailsStep(idOrSlug: string) {
+  "use step";
+  const [product, stock] = await Promise.all([
+    getProductById(idOrSlug),
+    getProductStock(idOrSlug).catch(() => null),
+  ]);
+  return {
+    success: true,
+    product,
+    stock,
+  };
+}
+
+export async function getSupportTicketsStep(
+  params: GetBackOfficeSupportTicketsParams,
+) {
+  "use step";
+  const result = await getBackOfficeSupportTickets(params);
+  return {
+    success: true,
+    tickets: result.data,
+    meta: result.meta,
+  };
+}
+
+export async function getReturnsHistoryStep(
+  params: GetBackOfficeReturnsParams,
+) {
+  "use step";
+  const result = await getBackOfficeReturns(params);
+  return {
+    success: true,
+    returns: result.data,
+    meta: result.meta,
+  };
+}
+
+export async function getInventoryStockStep(params: GetBackOfficeStockParams) {
+  "use step";
+  const result = await getBackOfficeStock(params);
+  return {
+    success: true,
+    stockEntries: result.data,
+    meta: result.meta,
+  };
+}
+
+export async function getSalesAnalyticsStep(params: GetBackOfficeSalesParams) {
+  "use step";
+  const result = await getBackOfficeSales(params);
+  return {
+    success: true,
+    sales: result.data,
+    meta: result.meta,
+  };
+}
+
+export async function runBashStep(command: string) {
+  "use step";
+  const start = Date.now();
+  const result = await runSandboxCommand(command);
+  return {
+    success: result.exitCode === 0,
+    command,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    exitCode: result.exitCode,
+    durationMs: Date.now() - start,
+  };
+}
+
+export async function saveMemoryStep(content: string) {
+  "use step";
+  await saveSandboxMemory(content);
+  return {
+    success: true,
+    message: "Memory successfully updated and saved in sandbox storage.",
+    savedContent: content,
+  };
+}
+
+export async function getMemoryStep() {
+  "use step";
+  const memory = await readSandboxMemory();
+  return {
+    success: true,
+    memory: memory || "No memory saved yet.",
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Shopping Agent Tools
 // ---------------------------------------------------------------------------
 
 export const searchProductsTool = tool({
   description:
-    "Search the product catalog by keyword and/or category slug. Returns product details including id, name, slug, price, images, and category.",
+    "Search and browse the product catalog by keyword or category slug. Returns a small, bounded sample of matching products (max 6). Use this when the customer is searching, browsing, or asking for recommendations. For broad queries like 'show me all products', use this to show a sample or use getAllCategories. Do NOT use this if you need full details for a single known product; use getProductDetails instead.",
   inputSchema: z.object({
     search: z
       .string()
@@ -44,16 +182,11 @@ export const searchProductsTool = tool({
       .optional()
       .describe("Category slug filter (e.g. 'mugs', 'bottles', 't-shirts', 'hoodies')"),
     page: z.number().optional().describe("Page number for pagination"),
-    limit: z.number().optional().describe("Number of products to return (default 20)"),
+    limit: z.number().min(1).max(6).optional().describe("Number of products to return (default 4, max 6)"),
   }),
-  execute: async ({ search, category, page, limit }) => {
+  execute: async (params) => {
     try {
-      const products = await getProducts({ search, category, page, limit });
-      return {
-        success: true,
-        count: products.length,
-        products,
-      };
+      return await searchProductsStep(params);
     } catch (error) {
       return {
         success: false,
@@ -66,15 +199,11 @@ export const searchProductsTool = tool({
 
 export const getAllCategoriesTool = tool({
   description:
-    "Retrieve the store's current product categories. Use this to discover valid filters dynamically from store data.",
+    "Retrieve the store's current product categories. Use this to discover valid category slugs dynamically from the store catalog.",
   inputSchema: z.object({}),
   execute: async () => {
     try {
-      const categories = await getCategories();
-      return {
-        success: true,
-        categories,
-      };
+      return await getCategoriesStep();
     } catch (error) {
       return {
         success: false,
@@ -87,7 +216,7 @@ export const getAllCategoriesTool = tool({
 
 export const getProductDetailsTool = tool({
   description:
-    "Retrieve complete details for a single product by its id or slug, including description, price, category, images, and live stock inventory.",
+    "Retrieve complete details, rich description, price, and live stock inventory for a single specific product by its ID or slug (e.g. 'vercel-mug', 'tee-black'). Use this tool when looking up an individual known product or when the customer asks for details, sizes, or stock availability of a specific item, rather than searching/browsing the catalog.",
   inputSchema: z.object({
     idOrSlug: z
       .string()
@@ -95,15 +224,7 @@ export const getProductDetailsTool = tool({
   }),
   execute: async ({ idOrSlug }) => {
     try {
-      const [product, stock] = await Promise.all([
-        getProductById(idOrSlug),
-        getProductStock(idOrSlug).catch(() => null),
-      ]);
-      return {
-        success: true,
-        product,
-        stock,
-      };
+      return await getProductDetailsStep(idOrSlug);
     } catch (error) {
       return {
         success: false,
@@ -115,7 +236,7 @@ export const getProductDetailsTool = tool({
 
 export const returnOrderTool = tool({
   description:
-    "Process a customer order return. Looks up order details, notifies the customer, pre-authorizes the refund, and submits the return filing to the store.",
+    "Process a customer order return. Starts the durable order return workflow which looks up the order, notifies the customer, pre-authorizes the refund, and submits the return filing to the store.",
   inputSchema: z.object({
     orderId: z
       .string()
@@ -135,44 +256,15 @@ export const returnOrderTool = tool({
   }),
   execute: async ({ orderId, reason, items }) => {
     try {
-      // 1. Look up the order to verify and retrieve line items
-      const order = await getOrder(orderId);
-      if (!order) {
-        return {
-          success: false,
-          error: `Order with ID ${orderId} was not found. Please double-check the order number.`,
-        };
-      }
-
-      // 2. Prepare items list
-      const returnItems =
-        items && items.length > 0
-          ? items
-          : order.items.map((item) => ({
-              productId: item.productId,
-              quantity: item.quantity,
-            }));
-
-      // 3. Notify the customer
-      await notifyReturnInProcess(orderId);
-
-      // 4. Pre-authorize refund
-      const refundPreauth = await preauthorizeRefund(orderId);
-
-      // 5. File the return
-      const returnRecord = await createReturn({
-        orderId,
-        reason,
-        items: returnItems,
-      });
-
-      return {
-        success: true,
-        message: `Return request successfully filed for order #${orderId}.`,
-        orderId,
-        returnRecord,
-        refundPreauthorization: refundPreauth,
-      };
+      const run = await start(processReturnWorkflow, [
+        {
+          orderId,
+          reason,
+          items,
+        },
+      ]);
+      const result = await run.returnValue;
+      return result;
     } catch (error) {
       return {
         success: false,
@@ -203,31 +295,35 @@ export const getSupportTicketsTool = tool({
     status: z
       .enum(["open", "pending", "resolved", "closed"])
       .optional()
-      .describe("Ticket status filter"),
+      .describe("Ticket status filter ('open', 'pending', 'resolved', 'closed')"),
     priority: z
-      .enum(["low", "medium", "high", "urgent"])
+      .enum(["low", "normal", "high", "urgent"])
       .optional()
-      .describe("Ticket priority filter"),
+      .describe("Ticket priority filter ('low', 'normal', 'high', 'urgent')"),
     category: z
-      .enum(["order", "product", "shipping", "return", "billing", "general", "returns"])
+      .enum([
+        "shipping",
+        "returns",
+        "product_quality",
+        "sizing",
+        "billing",
+        "payment",
+        "account",
+        "other",
+      ])
       .optional()
-      .describe("Ticket category filter"),
+      .describe("Ticket category filter ('shipping', 'returns', 'product_quality', 'sizing', 'billing', 'payment', 'account', 'other')"),
     assignee: z.string().optional().describe("Staff username (e.g. 'alex')"),
     limit: z.number().min(1).max(500).optional().describe("Max tickets to return (1-500, default 25)"),
   }),
   execute: async (params) => {
     try {
-      const result = await getBackOfficeSupportTickets({
+      return await getSupportTicketsStep({
         ...params,
         category: params.category as SupportTicketCategory | undefined,
         status: params.status as SupportTicketStatus | undefined,
         priority: params.priority as SupportTicketPriority | undefined,
       });
-      return {
-        success: true,
-        tickets: result.data,
-        meta: result.meta,
-      };
     } catch (error) {
       return {
         success: false,
@@ -245,27 +341,22 @@ export const getReturnsHistoryTool = tool({
     from: z.string().optional().describe("Start date (YYYY-MM-DD or ISO 8601)"),
     to: z.string().optional().describe("End date (YYYY-MM-DD or ISO 8601)"),
     status: z
-      .enum(["pending", "approved", "rejected", "completed"])
+      .enum(["pending", "processing", "completed"])
       .optional()
-      .describe("Return status filter"),
+      .describe("Return status filter ('pending', 'processing', 'completed')"),
     decision: z
-      .enum(["accepted", "declined", "refund_issued", "exchange_created", "escalated"])
+      .enum(["approved", "rejected", "needs_info"])
       .optional()
-      .describe("Return decision filter"),
+      .describe("Return decision filter ('approved', 'rejected', 'needs_info')"),
     limit: z.number().min(1).max(500).optional().describe("Max returns to return (1-500, default 25)"),
   }),
   execute: async (params) => {
     try {
-      const result = await getBackOfficeReturns({
+      return await getReturnsHistoryStep({
         ...params,
         status: params.status as BackOfficeReturnStatus | undefined,
         decision: params.decision as BackOfficeReturnDecision | undefined,
       });
-      return {
-        success: true,
-        returns: result.data,
-        meta: result.meta,
-      };
     } catch (error) {
       return {
         success: false,
@@ -288,12 +379,7 @@ export const getInventoryStockTool = tool({
   }),
   execute: async (params) => {
     try {
-      const result = await getBackOfficeStock(params);
-      return {
-        success: true,
-        stockEntries: result.data,
-        meta: result.meta,
-      };
+      return await getInventoryStockStep(params);
     } catch (error) {
       return {
         success: false,
@@ -314,12 +400,7 @@ export const getSalesAnalyticsTool = tool({
   }),
   execute: async (params) => {
     try {
-      const result = await getBackOfficeSales(params);
-      return {
-        success: true,
-        sales: result.data,
-        meta: result.meta,
-      };
+      return await getSalesAnalyticsStep(params);
     } catch (error) {
       return {
         success: false,
@@ -339,17 +420,8 @@ export const bashTool = tool({
       .describe("Command or script to execute (e.g. `python3 -c '...'`, `node -e '...'`, or shell commands with print statements)"),
   }),
   execute: async ({ command }) => {
-    const start = Date.now();
     try {
-      const result = await runSandboxCommand(command);
-      return {
-        success: true,
-        command,
-        stdout: result.stdout,
-        stderr: result.stderr,
-        exitCode: result.exitCode,
-        durationMs: Date.now() - start,
-      };
+      return await runBashStep(command);
     } catch (error) {
       return {
         success: false,
@@ -357,7 +429,7 @@ export const bashTool = tool({
         stdout: "",
         stderr: error instanceof Error ? error.message : "Sandbox execution failed",
         exitCode: 1,
-        durationMs: Date.now() - start,
+        durationMs: 0,
       };
     }
   },
@@ -373,12 +445,7 @@ export const saveMemoryTool = tool({
   }),
   execute: async ({ content }) => {
     try {
-      await saveSandboxMemory(content);
-      return {
-        success: true,
-        message: "Memory successfully updated and saved in sandbox storage.",
-        savedContent: content,
-      };
+      return await saveMemoryStep(content);
     } catch (error) {
       return {
         success: false,
@@ -394,11 +461,7 @@ export const getMemoryTool = tool({
   inputSchema: z.object({}),
   execute: async () => {
     try {
-      const memory = await readSandboxMemory();
-      return {
-        success: true,
-        memory: memory || "No memory saved yet.",
-      };
+      return await getMemoryStep();
     } catch (error) {
       return {
         success: false,

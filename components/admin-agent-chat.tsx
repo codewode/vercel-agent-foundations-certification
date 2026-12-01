@@ -1,8 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport } from "ai";
+import { WorkflowChatTransport } from "@ai-sdk/workflow/client";
 import {
   Conversation,
   ConversationContent,
@@ -47,10 +47,34 @@ const SUGGESTIONS = [
 export function AdminAgentChat() {
   const [input, setInput] = useState("");
 
+  const activeRunId = useMemo(() => {
+    if (typeof window === "undefined") return undefined;
+    return localStorage.getItem("active-admin-workflow-run-id") ?? undefined;
+  }, []);
+
   const { messages, sendMessage, status, error } = useChat({
-    transport: new DefaultChatTransport({
+    resume: Boolean(activeRunId),
+    transport: new WorkflowChatTransport({
       api: "/api/admin/chat",
-    }),
+      maxConsecutiveErrors: 10,
+      onChatSendMessage: (response) => {
+        const workflowRunId = response.headers.get("x-workflow-run-id");
+        if (workflowRunId) {
+          localStorage.setItem("active-admin-workflow-run-id", workflowRunId);
+        }
+      },
+      onChatEnd: () => {
+        localStorage.removeItem("active-admin-workflow-run-id");
+      },
+      prepareReconnectToStreamRequest: ({ api, ...rest }) => {
+        const runId = localStorage.getItem("active-admin-workflow-run-id");
+        if (!runId) throw new Error("No active admin workflow run ID found");
+        return {
+          ...rest,
+          api: `/api/admin/chat/${encodeURIComponent(runId)}/stream`,
+        };
+      },
+    }) as any,
   });
 
   const isGenerating = status === "submitted" || status === "streaming";
